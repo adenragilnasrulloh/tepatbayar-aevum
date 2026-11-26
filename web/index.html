@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>TepatBayar — Invoice & Payee Check on Aevum</title>
+<style>
+  body{font-family:system-ui,sans-serif;max-width:720px;margin:24px auto;padding:0 16px;color:#111}
+  h1{font-size:22px} h2{font-size:16px;margin-top:28px}
+  input,button{font-size:14px;padding:8px;margin:4px 0;width:100%;box-sizing:border-box}
+  button{background:#111;color:#fff;border:0;border-radius:8px;cursor:pointer}
+  button:disabled{opacity:.4;cursor:not-allowed}
+  .card{border:1px solid #ddd;border-radius:12px;padding:16px;margin:12px 0}
+  .ok{color:#0a7d2c}.bad{color:#b00020}.muted{color:#666;font-size:13px}
+  code{word-break:break-all}
+</style>
+</head>
+<body>
+<h1>TepatBayar — Invoice &amp; Payee Check on Aevum</h1>
+<p class="muted">Check who you're paying before you sign. Aevum Testnet (44005) · tUSD8</p>
+
+<div class="card">
+  <button id="connect">Connect wallet</button>
+  <div id="account" class="muted">Not connected</div>
+  <div id="balances" class="muted"></div>
+</div>
+
+<h2>1 · Register as payee</h2>
+<div class="card">
+  <input id="payeeName" placeholder="Display name (e.g. Toko Berkah)" />
+  <button id="register">Register my name</button>
+</div>
+
+<h2>2 · Create invoice (merchant)</h2>
+<div class="card">
+  <input id="invPayee" placeholder="Payee address 0x…" />
+  <input id="invAmount" placeholder="Amount in tUSD8 (e.g. 5)" inputmode="decimal" />
+  <input id="invMemo" placeholder="Memo (e.g. Order #1)" />
+  <input id="invHours" placeholder="Expiry in hours (e.g. 24)" inputmode="numeric" />
+  <button id="create">Create invoice</button>
+  <div id="created" class="muted"></div>
+</div>
+
+<h2>3 · Check &amp; pay invoice (payer)</h2>
+<div class="card">
+  <input id="invId" placeholder="Invoice ID 0x…" />
+  <button id="check">Check payee</button>
+  <div id="invoiceInfo"></div>
+  <button id="pay" disabled>Approve + Pay exact amount</button>
+  <div id="payResult" class="muted"></div>
+</div>
+
+<p class="muted">Contract: <code id="contractAddr"></code> · <a id="explorer" target="_blank" rel="noreferrer">Explorer</a></p>
+<div id="log" class="muted"></div>
+
+<script type="module">
+import { createPublicClient, createWalletClient, custom, http, parseUnits, formatUnits, defineChain } from "https://esm.sh/viem@2";
+
+// TepatBayar deployed 26 Nov 2026 on Aevum Testnet (block 4181090).
+const CONTRACT = "0xf56941578014ae225B02844a4214FBc3F704893A";
+const TUSD8 = "0x456569838f1d43009A91ebA4263147Afd7233483";
+const aevum = defineChain({ id: 44005, name: "Aevum Testnet", nativeCurrency: { name: "tQDAY", symbol: "tQDAY", decimals: 18 }, rpcUrls: { default: { http: ["https://rpc-test.qday.info"] } }, blockExplorers: { default: { name: "Aevum Explorer", url: "https://explorer-test.qday.info" } } });
+
+const ABI = [
+  { type:"function", name:"registerPayee", stateMutability:"nonpayable", inputs:[{name:"name",type:"string"}], outputs:[] },
+  { type:"function", name:"createInvoice", stateMutability:"nonpayable", inputs:[{name:"payee",type:"address"},{name:"amount",type:"uint256"},{name:"memo",type:"string"},{name:"expiry",type:"uint64"}], outputs:[{name:"invoiceId",type:"bytes32"}] },
+  { type:"function", name:"payInvoice", stateMutability:"nonpayable", inputs:[{name:"invoiceId",type:"bytes32"}], outputs:[] },
+  { type:"function", name:"invoiceOf", stateMutability:"view", inputs:[{name:"invoiceId",type:"bytes32"}], outputs:[{name:"",type:"tuple",components:[{name:"creator",type:"address"},{name:"payee",type:"address"},{name:"amount",type:"uint256"},{name:"expiry",type:"uint64"},{name:"memoHash",type:"bytes32"},{name:"status",type:"uint8"}]}] },
+  { type:"function", name:"payeeName", stateMutability:"view", inputs:[{name:"",type:"address"}], outputs:[{name:"",type:"string"}] },
+  { type:"function", name:"isPayeeRegistered", stateMutability:"view", inputs:[{name:"payee",type:"address"}], outputs:[{name:"",type:"bool"}] },
+  { type:"event", name:"InvoiceCreated", inputs:[{name:"invoiceId",type:"bytes32",indexed:true},{name:"creator",type:"address",indexed:true},{name:"payee",type:"address",indexed:true},{name:"amount",type:"uint256"},{name:"expiry",type:"uint64"},{name:"memoHash",type:"bytes32"}] },
+];
+const ERC20 = [
+  { type:"function", name:"balanceOf", stateMutability:"view", inputs:[{name:"",type:"address"}], outputs:[{name:"",type:"uint256"}] },
+  { type:"function", name:"approve", stateMutability:"nonpayable", inputs:[{name:"s",type:"address"},{name:"v",type:"uint256"}], outputs:[{name:"",type:"bool"}] },
+];
+const STATUS = ["None","Open","Paid","Cancelled"];
+const pub = createPublicClient({ chain: aevum, transport: http() });
+let wallet, account, currentInvoice;
+const $ = id => document.getElementById(id);
+const log = m => { $("log").textContent = m; };
+$("contractAddr").textContent = CONTRACT;
+$("explorer").href = "https://explorer-test.qday.info/address/" + CONTRACT;
+
+$("connect").onclick = async () => {
+  if (!window.ethereum) return log("No wallet found. Install Rabby/MetaMask.");
+  wallet = createWalletClient({ chain: aevum, transport: custom(window.ethereum) });
+  try { await wallet.switchChain({ id: 44005 }); }
+  catch { await wallet.addChain({ chain: aevum }); await wallet.switchChain({ id: 44005 }); }
+  [account] = await wallet.requestAddresses();
+  $("account").textContent = "Connected: " + account;
+  const [gas, usd] = await Promise.all([
+    pub.getBalance({ address: account }),
+    pub.readContract({ address: TUSD8, abi: ERC20, functionName: "balanceOf", args: [account] }),
+  ]);
+  $("balances").textContent = `tQDAY ${formatUnits(gas,18)} · tUSD8 ${formatUnits(usd,6)}`;
+};
+
+$("register").onclick = async () => {
+  const hash = await wallet.writeContract({ address: CONTRACT, abi: ABI, functionName: "registerPayee", args: [$("payeeName").value], account });
+  log("Register tx: " + hash);
+};
+
+$("create").onclick = async () => {
+  const expiry = BigInt(Math.floor(Date.now()/1000) + Number($("invHours").value || 24) * 3600);
+  const hash = await wallet.writeContract({ address: CONTRACT, abi: ABI, functionName: "createInvoice", args: [$("invPayee").value, parseUnits($("invAmount").value, 6), $("invMemo").value, expiry], account });
+  const receipt = await pub.waitForTransactionReceipt({ hash });
+  log("Create tx: " + hash + " (find InvoiceCreated event for the ID)");
+  $("created").textContent = "Tx: " + hash;
+};
+
+$("check").onclick = async () => {
+  const id = $("invId").value.trim();
+  const inv = await pub.readContract({ address: CONTRACT, abi: ABI, functionName: "invoiceOf", args: [id] });
+  currentInvoice = { id, ...inv };
+  const [name, reg] = await Promise.all([
+    pub.readContract({ address: CONTRACT, abi: ABI, functionName: "payeeName", args: [inv.payee] }),
+    pub.readContract({ address: CONTRACT, abi: ABI, functionName: "isPayeeRegistered", args: [inv.payee] }),
+  ]);
+  const expired = Number(inv.expiry) * 1000 < Date.now();
+  $("invoiceInfo").innerHTML =
+    `<p>Payee: <b>${name || "(no name)"}</b> ${reg ? '<span class="ok">✓ Registered</span>' : '<span class="bad">⚠ Unregistered</span>'}</p>` +
+    `<p>Address: <code>${inv.payee}</code></p>` +
+    `<p>Amount: <b>${formatUnits(inv.amount,6)} tUSD8</b> · Status: <b>${STATUS[inv.status]}</b>${expired ? ' · <span class="bad">Expired</span>' : ""}</p>` +
+    `<p class="muted">Expires: ${new Date(Number(inv.expiry)*1000).toLocaleString()}</p>`;
+  $("pay").disabled = !(inv.status === 1 && !expired);
+};
+
+$("pay").onclick = async () => {
+  const { id, amount } = currentInvoice;
+  const a = await wallet.writeContract({ address: TUSD8, abi: ERC20, functionName: "approve", args: [CONTRACT, amount], account });
+  await pub.waitForTransactionReceipt({ hash: a });
+  const p = await wallet.writeContract({ address: CONTRACT, abi: ABI, functionName: "payInvoice", args: [id], account });
+  await pub.waitForTransactionReceipt({ hash: p });
+  $("payResult").innerHTML = `Paid ✓ <a target="_blank" href="https://explorer-test.qday.info/tx/${p}">View receipt</a>`;
+};
+</script>
+</body>
+</html>
