@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-// Draft tests — run with `forge test` after installing Foundry + forge-std.
-// Mock token keeps tests independent of the live tUSD8; fork tests against
-// the real tUSD8 (0x456569838f1d43009A91ebA4263147Afd7233483) come later.
-
+import {Test} from "forge-std/Test.sol";
 import {TepatBayar} from "../src/TepatBayar.sol";
 
 contract MockUSD8 {
@@ -18,11 +15,94 @@ contract MockUSD8 {
     }
 }
 
-// Test cases to implement with forge-std Test:
-// 1. testPayExactAmount: create invoice 5 tUSD8, approve, pay -> Paid, payee balance +5.
-// 2. testDoublePayReverts: second payInvoice reverts InvoiceNotOpen.
-// 3. testPayAfterExpiryReverts: warp past expiry -> InvoiceExpired.
-// 4. testCancelByCreator: cancel -> pay reverts InvoiceNotOpen.
-// 5. testCancelByStrangerReverts: NotCreator.
-// 6. testWrongApprovalReverts: approve less than amount -> TransferFailed / token revert.
-// 7. testRegisterPayee: isPayeeRegistered true after registerPayee.
+contract TepatBayarTest is Test {
+    TepatBayar tp;
+    MockUSD8 token;
+    address merchant = makeAddr("merchant");
+    address payee = makeAddr("payee");
+    address payer = makeAddr("payer");
+    uint64 expiry;
+
+    function setUp() public {
+        token = new MockUSD8();
+        tp = new TepatBayar(address(token));
+        expiry = uint64(block.timestamp + 1 days);
+        token.mint(payer, 100_000000); // 100 tUSD8 (6 decimals)
+        vm.prank(payee);
+        tp.registerPayee("Toko Berkah");
+    }
+
+    function _invoice() internal returns (bytes32 id) {
+        vm.prank(merchant);
+        id = tp.createInvoice(payee, 5_000000, "Order #1", expiry);
+    }
+
+    function testPayExactAmount() public {
+        bytes32 id = _invoice();
+        vm.startPrank(payer);
+        token.approve(address(tp), 5_000000);
+        tp.payInvoice(id);
+        vm.stopPrank();
+        assertTrue(tp.isPaid(id));
+        assertEq(token.balanceOf(payee), 5_000000);
+    }
+
+    function testDoublePayReverts() public {
+        bytes32 id = _invoice();
+        vm.startPrank(payer);
+        token.approve(address(tp), 10_000000);
+        tp.payInvoice(id);
+        vm.expectRevert(TepatBayar.InvoiceNotOpen.selector);
+        tp.payInvoice(id);
+        vm.stopPrank();
+    }
+
+    function testPayAfterExpiryReverts() public {
+        bytes32 id = _invoice();
+        vm.warp(block.timestamp + 2 days);
+        vm.startPrank(payer);
+        token.approve(address(tp), 5_000000);
+        vm.expectRevert(TepatBayar.InvoiceExpired.selector);
+        tp.payInvoice(id);
+        vm.stopPrank();
+    }
+
+    function testCancelByCreator() public {
+        bytes32 id = _invoice();
+        vm.prank(merchant);
+        tp.cancelInvoice(id);
+        vm.startPrank(payer);
+        token.approve(address(tp), 5_000000);
+        vm.expectRevert(TepatBayar.InvoiceNotOpen.selector);
+        tp.payInvoice(id);
+        vm.stopPrank();
+    }
+
+    function testCancelByStrangerReverts() public {
+        bytes32 id = _invoice();
+        vm.prank(payer);
+        vm.expectRevert(TepatBayar.NotCreator.selector);
+        tp.cancelInvoice(id);
+    }
+
+    function testInsufficientApprovalReverts() public {
+        bytes32 id = _invoice();
+        vm.startPrank(payer);
+        token.approve(address(tp), 1_000000); // less than invoice amount
+        vm.expectRevert();
+        tp.payInvoice(id);
+        vm.stopPrank();
+        assertFalse(tp.isPaid(id));
+    }
+
+    function testRegisterPayee() public {
+        assertTrue(tp.isPayeeRegistered(payee));
+        assertFalse(tp.isPayeeRegistered(payer));
+    }
+
+    function testZeroAmountReverts() public {
+        vm.prank(merchant);
+        vm.expectRevert(TepatBayar.ZeroAmount.selector);
+        tp.createInvoice(payee, 0, "x", expiry);
+    }
+}
